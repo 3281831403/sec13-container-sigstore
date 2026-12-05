@@ -12,7 +12,8 @@ MEDIA_TYPES = (
     "application/vnd.dev.sigstore.bundle+json;version=0.2",
     "application/vnd.dev.sigstore.bundle+json;version=0.3",
 )
-HEX = frozenset("0123456789abcdefABCDEF")
+# Lowercase hex only: comparisons are case sensitive.
+HEX = frozenset("0123456789abcdef")
 ALGS = ("sha256",)
 TREE_SIZES = (2, 4, 8, 16, 32, 64)
 EKU = ("code-signing", "server-auth", "timestamping")
@@ -57,7 +58,7 @@ def _hex(value, width):
 def canonical_json(value):
     """Serialize a value into the exact bytes this verifier hashes."""
     return json.dumps(
-        value, separators=(",", ":"), ensure_ascii=True
+        value, sort_keys=True, separators=(",", ":"), ensure_ascii=True
     ).encode("ascii")
 
 
@@ -74,12 +75,14 @@ def _root_from(index, size, leaf, path):
     if index >= size:
         raise ValueError(ERROR)
     node = leaf
-    last = size - 1
     for sibling in path:
         sibling = bytes.fromhex(sibling)
-        node = _pair_hash(node, sibling)
+        # The side determines the order of the pair; trailing nodes climb left.
+        if index & 1:
+            node = _pair_hash(sibling, node)
+        else:
+            node = _pair_hash(node, sibling)
         index >>= 1
-        last >>= 1
     return node
 
 
@@ -148,7 +151,9 @@ def _parse_entry(raw):
     if not isinstance(proof, dict) or set(proof) != PROOF_FIELDS:
         raise ValueError(ERROR)
     hashes = proof["hashes"]
-    if not isinstance(hashes, list) or not 1 <= len(hashes) <= MAX_PATH:
+    # The path may be empty when a log's tree spans a single leaf; a size of
+    # two or more needs at least one sibling on the way to the root.
+    if not isinstance(hashes, list) or len(hashes) > MAX_PATH:
         raise ValueError(ERROR)
     return {
         "index": _int(raw["index"], 0, 2**20),
@@ -217,16 +222,21 @@ def verify_chain(parsed, roots, now):
     if not isinstance(roots, (list, tuple)) or len(roots) > MAX_ROOTS:
         raise ValueError(ERROR)
     anchors = [_text(item, MAX_NAME) for item in roots]
+    # An empty anchor set trusts nothing at all.
+    if not anchors:
+        raise ValueError(ERROR)
     chain = parsed["certs"]
     for position in range(len(chain) - 1):
-        if chain[position]["subject"] != chain[position + 1]["issuer"]:
+        # Each certificate must name its parent: issuer of this one = subject of the next.
+        if chain[position]["issuer"] != chain[position + 1]["subject"]:
             raise ValueError(ERROR)
     if chain[-1]["subject"] not in anchors:
         raise ValueError(ERROR)
     for cert in chain:
-        if now < cert["notBefore"] or now > cert["notAfter"]:
+        # Half-open windows: notBefore is inclusive, notAfter is exclusive.
+        if not cert["notBefore"] <= now < cert["notAfter"]:
             raise ValueError(ERROR)
-    if not chain[0]["eku"]:
+    if "code-signing" not in chain[0]["eku"]:
         raise ValueError(ERROR)
     state = dict(parsed)
     state["state"] = "chained"
@@ -249,12 +259,19 @@ def verify_inclusion(chained, log_keys, now):
     leaf = chained["certs"][0]
     indices = []
     roots = []
+    seen = set()
     for entry in chained["entries"]:
         if entry["logId"] not in keys:
             raise ValueError(ERROR)
         if entry["treeSize"] not in TREE_SIZES:
             raise ValueError(ERROR)
-        if entry["integratedTime"] < leaf["notBefore"]:
+        if entry["index"] in seen:
+            raise ValueError(ERROR)
+        seen.add(entry["index"])
+        # Integrated inside the leaf's half-open window, and not in the future.
+        if not leaf["notBefore"] <= entry["integratedTime"] < leaf["notAfter"]:
+            raise ValueError(ERROR)
+        if entry["integratedTime"] > now:
             raise ValueError(ERROR)
         computed = _root_from(
             entry["index"], entry["treeSize"], _leaf_hash(entry), entry["hashes"]
@@ -276,6 +293,11 @@ def verify_inclusion(chained, log_keys, now):
 
 
 def _identity_match(pattern, san):
+    # A lone "*" is never a valid identity pattern.
+    if pattern == "*":
+        return False
+    if pattern.endswith("*"):
+        return san.startswith(pattern[:-1])
     return pattern == san
 
 
@@ -337,7 +359,10 @@ def run_verification(bundle, roots, log_keys, policy, now=0, expected=""):
         identified = match_identity(logged, policy)
     except ValueError:
         return _reject("identity", "identity_denied")
-    if expected and _hex(expected, 64) != identified["digest"]:
+    if not expected:
+        # Nothing to settle against: stop after the four checked stages.
+        return identified
+    if _hex(expected, 64) != identified["digest"]:
         return _reject("verdict", "digest_mismatch")
     return {
         "state": "verified",
@@ -350,6 +375,6 @@ def run_verification(bundle, roots, log_keys, policy, now=0, expected=""):
         "subject": identified["subject"],
         "indices": identified["indices"],
         "roots": identified["roots"],
-        "logs": identified["logs"],
+        "logs": sorted(identified["logs"]),
         "chain": identified["chain"],
     }
